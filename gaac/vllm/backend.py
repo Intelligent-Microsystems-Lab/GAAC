@@ -1,9 +1,9 @@
-"""GAAC attention backend for vLLM V1 (0.17.1): the lossless compressed KV cache lives in vLLM's own paged block buffer and is read
-directly by the fused decode kernel.  Enabled by GAAC_VLLM=1 in a vLLM patched with vllm/vllm-0.17.1-gaac.patch.
+"""GAAC attention backend for vLLM V1 (0.17.1 and 0.31.0+): the lossless compressed KV cache lives in vLLM's own paged block buffer and is read
+directly by the fused decode kernel.  Enabled by GAAC_VLLM=1 in a vLLM patched with vllm/vllm-0.17.1-gaac.patch or vllm/vllm-0.31.0-gaac.patch.
 
 vLLM's per-layer KV buffer holds compressed 16-token kernel blocks (gaac/vllm/paged_kernel.py layout, 2*n_kv' tile slots per block),
-so the block manager, scheduler, prefix caching and CUDA graphs stay vLLM's; the backend defines the block bytes (page_size_bytes,
-called from the patched AttentionSpec), the store path (gaac/vllm/store.py) and the attention:
+so the block manager, scheduler, prefix caching and CUDA graphs stay vLLM's; the backend defines the block bytes (page_size_bytes
+on 0.17.1, customize_spec on 0.31.0+), the store path (gaac/vllm/store.py) and the attention:
   decode (query_len == 1)  -> fused paged attention over the compressed blocks + raw side pool
   prefill without context  -> FlashAttention varlen over this step's K/V
   prefill with context     -> context blocks decompressed (Triton) into a flat bf16 scratch + FlashAttention varlen
@@ -16,18 +16,24 @@ Environment:
   GAAC_CALIB=<file.pt>   calibration run: collect exponent histograms over prefill K/V and write the bases file (use a long prompt,
                          enforce_eager, and no GAAC_BASES: every tile then stays raw, so size the raw pool to the prompt)
   GAAC_OVF_SLOT=128      escape bytes per tile slot (tiles that need more stay raw in the side pool, still lossless)
-  GAAC_RAW_TILES=<n>     raw side-pool size per layer (default: filling blocks of max_num_seqs sequences + 1% of the blocks)
+  GAAC_RAW_TILES=<n>     raw side-pool size per layer (default: filling blocks of max_num_seqs sequences + 2% of the blocks)
+  GAAC_STATS_FILE=<path> optional JSON path for periodic and atexit raw-tile fallback telemetry
 Limitation: multi-token decode (speculative decoding) is not supported.
 """
 from __future__ import annotations
 import os, re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import ClassVar, Optional
+import atexit, json
 import numpy as np, torch
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, AttentionImpl, AttentionMetadataBuilder, AttentionType, CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import AttentionSpec
+try:
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+except ImportError:
+    KVCacheLayout = None
 from .store import LayerState, OVF_OFF
 from .paged_kernel import paged_attention, choose_nsplit
 from .paged_kernel256 import paged_attention256
@@ -102,11 +108,27 @@ def _scratch(rows: int, n_kv: int, device):
 
 class GAACBackend(AttentionBackend):
     accept_output_buffer: bool = True
+    forward_includes_kv_cache_update: bool = True
     supported_dtypes = [torch.bfloat16]
     supported_kv_cache_dtypes = ["auto", "bfloat16"]
 
-    @staticmethod
-    def get_supported_kernel_block_sizes():
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        """vLLM 0.31+: pack K+V compressed tiles into state_content_bytes per (kv_head, token)."""
+        if not hasattr(spec, "state_content_bytes") or spec.state_content_bytes is not None:
+            return spec
+        assert TS % BLOCK == 0, f"GAAC: TS={TS} must be divisible by {BLOCK}"
+        content_bytes = 2 * (spec.head_size // 128) * (TS // BLOCK)
+        return replace(spec, state_content_bytes=content_bytes)
+
+    @classmethod
+    def supported_kv_cache_layouts(cls):
+        if KVCacheLayout is None:
+            return None
+        return (KVCacheLayout.LBHNC, KVCacheLayout.LBNHC)
+
+    @classmethod
+    def get_supported_kernel_block_sizes(cls, kv_cache_spec=None):
         return [BLOCK]
 
     @staticmethod
@@ -183,6 +205,7 @@ class GAACMetadataBuilder(AttentionMetadataBuilder[GAACMetadata]):
     def __init__(self, kv_cache_spec: AttentionSpec, layer_names: list[str], vllm_config: VllmConfig, device: torch.device):
         global BLOCKS_PER_KV_BLOCK
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.num_kv_heads = kv_cache_spec.num_kv_heads
         self.n_kv = eff_heads(kv_cache_spec.num_kv_heads, kv_cache_spec.head_size)
         assert kv_cache_spec.block_size == BLOCK, "GAAC: kernel block size 16 (the manager block may be any multiple of 16)"
         BLOCKS_PER_KV_BLOCK = vllm_config.cache_config.block_size // BLOCK
@@ -207,8 +230,15 @@ class GAACMetadataBuilder(AttentionMetadataBuilder[GAACMetadata]):
         nd, npf, ndt, npt = split_decodes_and_prefills(common, decode_threshold=1)
         R = common.num_reqs
         qsl = common.query_start_loc_cpu.numpy().astype(np.int64)
-        start = common.num_computed_tokens_cpu.numpy()[:R].astype(np.int64)
         qlen = qsl[1:R + 1] - qsl[:R]
+        if hasattr(common, "num_computed_tokens_cpu") and common.num_computed_tokens_cpu is not None:
+            start = common.num_computed_tokens_cpu.numpy()[:R].astype(np.int64)
+        elif getattr(common, "seq_lens_cpu_upper_bound", None) is not None:
+            seq_cpu = common.seq_lens_cpu_upper_bound[:R].numpy().astype(np.int64)
+            start = np.maximum(seq_cpu - qlen, 0)
+        else:
+            seq_cpu = common.seq_lens[:R].cpu().numpy().astype(np.int64)
+            start = np.maximum(seq_cpu - qlen, 0)
         # touched (request, logical block) pairs -> store entries
         lb0 = start // BLOCK; lb1 = (start + qlen - 1) // BLOCK; cnt = lb1 - lb0 + 1
         E = int(cnt.sum()); req = np.repeat(np.arange(R), cnt)
@@ -223,8 +253,11 @@ class GAACMetadataBuilder(AttentionMetadataBuilder[GAACMetadata]):
             freeq = self.freeq_buf[:E * 2 * self.n_kv]
         else:
             ent = torch.from_numpy(ent_cpu).to(self.device); freeq = torch.empty(E * 2 * self.n_kv, dtype=torch.int32, device=self.device)
-        ent[:, 0] = (common.slot_mapping[ent[:, 1].long()] // BLOCK).to(torch.int32)
-        nsplit = choose_nsplit(max(nd, 1), self.n_kv, self.max_model_len)          # fixed per batch size (baked into graphs)
+        sm = common.slot_mapping[ent[:, 1].long()]
+        ent[:, 0] = torch.where(sm >= 0, (sm // BLOCK).to(torch.int32), torch.tensor(-1, dtype=torch.int32, device=self.device))
+        bn = max(nd, 1) * self.num_kv_heads
+        target_ctas = 192 if 48 < bn < 96 else 96
+        nsplit = choose_nsplit(max(nd, 1), self.num_kv_heads, self.max_model_len, target_ctas=target_ctas)          # fixed per batch size (baked into graphs)
         # per-step housekeeping for all layers, outside any graph: release raw tiles of freed blocks, check pool exhaustion
         self.steps += 1
         if PENDING_FREE:
@@ -234,6 +267,8 @@ class GAACMetadataBuilder(AttentionMetadataBuilder[GAACMetadata]):
             for st in LAYER_STATES:
                 if int(st.err_host[0]) != 0: raise RuntimeError(f"GAAC: raw side pool exhausted ({int(st.err_host[0])} failed allocations); raise GAAC_RAW_TILES or GAAC_OVF_SLOT")
                 st.err_host.copy_(st.err, non_blocking=True)
+            if os.environ.get("GAAC_STATS_FILE") and self.steps % 32 == 0 and LAYER_STATES:
+                dump_gaac_stats()
         md = GAACMetadata(num_actual_tokens=common.num_actual_tokens, num_decodes=nd, num_decode_tokens=ndt, num_prefills=npf,
                           max_query_len=common.max_query_len, max_seq_len=common.max_seq_len, query_start_loc=common.query_start_loc,
                           seq_lens=common.seq_lens, block_table=common.block_table_tensor, slot_mapping=common.slot_mapping,
@@ -263,6 +298,7 @@ class GAACImpl(AttentionImpl):
         self.n_eff = eff_heads(num_kv_heads, head_size)          # 128-dim (half-)heads seen by the codec / store / bases
         self.state: Optional[LayerState] = None
         cfg = get_current_vllm_config()
+        self.cache_config = cfg.cache_config
         self.max_num_seqs = cfg.scheduler_config.max_num_seqs; self.max_model_len = cfg.model_config.max_model_len
         hf = cfg.model_config.hf_text_config if hasattr(cfg.model_config, "hf_text_config") else cfg.model_config.hf_config
         lt = getattr(hf, "layer_types", None)
@@ -270,14 +306,22 @@ class GAACImpl(AttentionImpl):
 
     def _get_state(self, layer, kv_cache: torch.Tensor) -> LayerState:
         if self.state is None:
+            global BLOCKS_PER_KV_BLOCK
             li = int(re.search(r"layers\.(\d+)\.", layer.layer_name).group(1))      # hf layer index (model.layers.N / language_model.model.layers.N)
             num_blocks = kv_cache.shape[0]
-            raw_tiles = int(os.environ.get("GAAC_RAW_TILES", "0")) or (2 * self.n_eff * 4 * self.max_num_seqs + int(0.01 * num_blocks * 2 * self.n_eff) + 64)
+            expected_bytes = num_blocks * block_bytes(self.n_eff)
+            actual_bytes = kv_cache.numel() * kv_cache.element_size()
+            assert actual_bytes == expected_bytes, f"GAAC KV buffer byte mismatch: got {actual_bytes}, expected {expected_bytes} (shape={tuple(kv_cache.shape)}, n_eff={self.n_eff}, TS={TS})"
+            num_mgr = getattr(self.cache_config, "num_gpu_blocks", None)
+            if num_mgr and num_blocks % num_mgr == 0:
+                BLOCKS_PER_KV_BLOCK = num_blocks // num_mgr
+            raw_tiles = int(os.environ.get("GAAC_RAW_TILES", "0")) or (2 * self.n_eff * 8 * self.max_num_seqs + int(0.02 * num_blocks * 2 * self.n_eff) + 128)
             if CALIB_FRESH:      # calibration without bases: flat windows, every tile of the prompt may stay raw
                 bases = _flat_bases(self.n_eff); raw_tiles = min(num_blocks, (self.max_model_len // 16 + 16) * self.max_num_seqs) * 2 * self.n_eff
             else:
                 bases = load_bases()[li]
             self.state = LayerState(num_blocks, self.n_eff, raw_tiles, bases, OVF_SLOT, kv_cache.device)
+            self.state.layer_idx = li
             self.state.err_host = torch.zeros(1, dtype=torch.int32, pin_memory=True); LAYER_STATES.append(self.state)
             self.li = li; ATTN_LAYERS.add(li)
         return self.state
@@ -308,16 +352,24 @@ class GAACImpl(AttentionImpl):
         if attn_metadata is None:            # profiling run
             return output
         md = attn_metadata; st = self._get_state(layer, kv_cache)
-        buf = kv_cache.view(torch.uint8).view(-1)
+        raw_view = kv_cache if kv_cache.is_contiguous() else kv_cache.transpose(1, 2)
+        assert raw_view.is_contiguous(), f"GAAC expects contiguous per-layer KV buffer, got shape={kv_cache.shape} stride={kv_cache.stride()}"
+        buf = raw_view.view(torch.uint8).reshape(-1)
         self._store(key, value, buf, md, st)
         self._attend(query, key, value, buf, md, st, output)
         return output
 
     def _store(self, key, value, buf, md, st):
         na = md.num_actual_tokens
-        if os.environ.get("GAAC_CALIB") and md.num_prefills:
+        if os.environ.get("GAAC_CALIB") and md.num_prefills and bool((md.ent[:, 0] >= 0).any().item()):
             self._calibrate(key[md.num_decode_tokens:na], value[md.num_decode_tokens:na])
-        st.store(key[:na].reshape(na, self.n_eff, 128).view(torch.int16), value[:na].reshape(na, self.n_eff, 128).view(torch.int16), buf, md.ent, md.freeq)
+        k_in = key[:na]
+        v_in = value[:na]
+        if k_in.stride(-1) != 1 or k_in.stride(-2) != self.head_size:
+            k_in = k_in.contiguous()
+        if v_in.stride(-1) != 1 or v_in.stride(-2) != self.head_size:
+            v_in = v_in.contiguous()
+        st.store(k_in.view(na, self.n_eff, 128).view(torch.int16), v_in.view(na, self.n_eff, 128).view(torch.int16), buf, md.ent, md.freeq)
 
     def _attend(self, query, key, value, buf, md, st, output):
         na = md.num_actual_tokens; nd = md.num_decodes
@@ -342,3 +394,50 @@ class GAACImpl(AttentionImpl):
                                            max_seqlen_k=md.ctx_max_k, softmax_scale=self.scale, causal=True)
             output[nd:na].copy_(o)
         return output
+
+
+def dump_gaac_stats(path: Optional[str] = None) -> dict:
+    """Summarize GAAC raw-tile pool usage and overflow fallback counts across all layers."""
+    stats = {
+        "ovf_slot": OVF_SLOT,
+        "tile_bytes": TS,
+        "blocks_per_kv_block": BLOCKS_PER_KV_BLOCK,
+        "layers": {},
+    }
+    tot_tiles = 0
+    tot_raw_mt = 0
+    tot_err = 0
+    for st in LAYER_STATES:
+        mt = st.mt
+        raw_in_mt = int((mt < 0).sum().item())
+        top = int(st.top.item())
+        used_pool = int(st.raw_tiles - top)
+        err = int(st.err.item())
+        li = getattr(st, "layer_idx", -1)
+        stats["layers"][str(li)] = {
+            "num_blocks": int(st.num_blocks),
+            "n_eff": int(st.n_kv),
+            "total_tiles": int(mt.numel()),
+            "raw_tiles_pool": int(st.raw_tiles),
+            "raw_tiles_used_pool": used_pool,
+            "raw_tiles_in_mt": raw_in_mt,
+            "err": err,
+        }
+        tot_tiles += int(mt.numel())
+        tot_raw_mt += raw_in_mt
+        tot_err += err
+    stats["summary"] = {
+        "num_layers": len(LAYER_STATES),
+        "total_tiles": tot_tiles,
+        "total_raw_in_mt": tot_raw_mt,
+        "total_err": tot_err,
+    }
+    out_path = path or os.environ.get("GAAC_STATS_FILE")
+    if out_path:
+        with open(out_path, "w") as f:
+            json.dump(stats, f, indent=2)
+    return stats
+
+
+if os.environ.get("GAAC_STATS_FILE"):
+    atexit.register(dump_gaac_stats)
