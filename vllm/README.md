@@ -6,15 +6,15 @@ them directly. vLLM keeps its scheduler, block manager, chunked prefill, prefix 
 | | |
 | --- | --- |
 | Platform | NVIDIA DGX Spark |
-| Container | `nvcr.io/nvidia/vllm:26.03-py3` |
+| Container | `nvcr.io/nvidia/vllm:26.03-py3` (vLLM `0.17.1`) or vLLM `0.31.0+` |
 | Models | decoder attention with head_dim 128 or 256 and GQA group ≤ 8: Qwen3 dense and the Qwen3.5/3.6/3.8 hybrids (only their full-attention layers use GAAC) |
-| vLLM changes | `vllm-0.17.1-gaac.patch` (for the vLLM in this container), 5 small edits that do nothing unless `GAAC_VLLM=1` |
+| vLLM changes | `vllm-0.17.1-gaac.patch` (5 small edits for vLLM `0.17.1`) or `vllm-0.31.0-gaac.patch` (4 small edits for vLLM `0.31.0+`; no-op unless `GAAC_VLLM=1`) |
 
 ## Setup
 
 ```bash
 docker run --gpus all -it --rm -v $PWD:/gaac -w /gaac nvcr.io/nvidia/vllm:26.03-py3 bash
-# inside the container:
+# inside the container (use vllm-0.31.0-gaac.patch on vLLM 0.31.0+):
 cd $(python -c "import vllm, os; print(os.path.dirname(os.path.dirname(vllm.__file__)))") \
   && patch -p1 < /gaac/vllm/vllm-0.17.1-gaac.patch && cd /gaac
 pip install -e /gaac --no-deps
@@ -53,3 +53,4 @@ llm = LLM(model="Qwen/Qwen3.8-27B", dtype="bfloat16", block_size=16)
 | `GAAC_BASES` | bases file written by the calibration step |
 | `GAAC_OVF_SLOT` | optional: escape bytes reserved per compressed tile (default 128) |
 | `GAAC_RAW_TILES` | optional: size of the per-layer pool for blocks kept as raw BF16 |
+| `GAAC_STATS_FILE` | optional: JSON path for periodic and exit raw-tile fallback telemetry |

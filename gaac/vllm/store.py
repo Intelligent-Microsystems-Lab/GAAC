@@ -179,6 +179,7 @@ class LayerState:
     _tables = {}
 
     def __init__(self, num_blocks: int, n_kv: int, raw_tiles: int, bases: dict, ovf_slot: int, device):
+        self.num_blocks, self.raw_tiles = num_blocks, raw_tiles
         self.n_kv, self.ovf_slot, self.TS = n_kv, ovf_slot, OVF_OFF + ovf_slot
         assert self.TS % 16 == 0, "OVF_SLOT must be a multiple of 16"
         self.mt = torch.arange(num_blocks * 2 * n_kv, dtype=torch.int32, device=device)          # every tile starts 'compressed at itself'
@@ -222,6 +223,7 @@ class LayerState:
 
     def release_blocks(self, blocks: torch.Tensor):
         """blocks: int32 [F] vLLM block ids whose content is dead (freed without prefix caching)."""
+        blocks = blocks[(blocks >= 0) & (blocks < self.num_blocks)]
         F = blocks.shape[0]
         if F == 0: return
         _release_blocks[(F,)](blocks, F, self.mt, self.stack, self.top, NT=2 * self.n_kv, num_warps=1)
